@@ -19,6 +19,9 @@ button:disabled{opacity:.4;cursor:default}
 #cal button:disabled{background:none}
 #cal .has{background:#d6e8f7}#cal .sel{background:#1565a8;color:#fff}
 h2{font-size:18px;margin:16px 0 4px}
+body.closed aside{display:none}
+#fold{position:fixed;left:10px;top:84px;z-index:1000}
+.row input[type=range]{width:100%}
 li{cursor:pointer;margin:6px 0}ul{padding-left:18px}
 </style>
 </head>
@@ -30,9 +33,18 @@ li{cursor:pointer;margin:6px 0}ul{padding-left:18px}
   <div id="cal"></div>
   <h2 id="title"></h2>
   <div id="info">最初にフォルダを選んでください。</div>
+  <div class="row"><label><input type="checkbox" id="color" checked> 速度で色分け</label></div>
+  <div id="legend"><span style="color:#2e8b57">■〜7</span> <span style="color:#e69500">■〜25</span> <span style="color:#1565a8">■〜60</span> <span style="color:#c0392b">■60km/h超</span></div>
+  <div class="row"><button id="play">▶ 再生</button><select id="rate"><option value="60">60倍速</option><option value="300" selected>300倍速</option><option value="1200">1200倍速</option></select></div>
+  <div class="row"><input type="range" id="time" min="0" max="0" value="0" aria-label="再生位置"></div>
+  <div id="now"></div>
   <ul id="stays"></ul>
+  <h2>場所から日付を検索</h2>
+  <div class="row"><select id="radius"><option value="100">半径100m</option><option value="300" selected>半径300m</option><option value="1000">半径1km</option></select><button id="pick">地図で指定</button></div>
+  <div id="status"></div><ul id="hits"></ul>
 </aside>
 <div id="map"></div>
+<button id="fold" title="サイドバーの表示切替">☰</button>
 <script>
 const $ = id => document.getElementById(id);
 const map = L.map('map').setView([35.86, 139.65], 11);
@@ -103,7 +115,7 @@ const step = n => { const d = days[days.indexOf(current) + n]; if (d) show(d); }
 $('prev').onclick = () => step(-1);
 $('next').onclick = () => step(1);
 addEventListener('keydown', e => {
-  if (e.target.tagName === 'SELECT' || e.target.id === 'map') return;
+  if (['SELECT','INPUT'].includes(e.target.tagName) || e.target.id === 'map') return;
   if (e.key === 'ArrowLeft') step(-1);
   if (e.key === 'ArrowRight') step(1);
 });
@@ -130,22 +142,28 @@ async function show(key) {
   $('prev').disabled = key === days[0];
   $('next').disabled = key === days.at(-1);
   $('title').textContent = `${key.slice(0,4)}年${+key.slice(4,6)}月${+key.slice(6)}日`;
-  $('info').textContent = '読み込み中…'; $('stays').innerHTML = ''; layer.clearLayers();
+  $('info').textContent = '読み込み中…'; $('stays').innerHTML = ''; layer.clearLayers(); reset();
   try {
     const text = await (await files.get(key).getFile()).text();
     if (id !== request) return;   // 連打時は最後の日だけ描画
     const xml = new DOMParser().parseFromString(text, 'application/xml');
-    const p = [...xml.getElementsByTagName('trkpt')].map(e => ({
-      ll: L.latLng(+e.getAttribute('lat'), +e.getAttribute('lon')),
-      t: Date.parse(e.getElementsByTagName('time')[0]?.textContent),
-      hdop: +(e.getElementsByTagName('hdop')[0]?.textContent ?? 0)
-    })).filter(x => x.hdop <= 10);
+    const p = [...xml.getElementsByTagName('trkpt')].map(e => {
+      const extra = {};
+      for (const c of e.children) extra[c.localName] = c.textContent;
+      return {ll: L.latLng(+e.getAttribute('lat'), +e.getAttribute('lon')), t: Date.parse(extra.time), hdop: +(extra.hdop ?? 0), extra};
+    }).filter(x => x.hdop <= 10);
     if (!p.length) { $('info').textContent = '表示できる位置データがありません。'; return; }
-
+    p.forEach((x, i) => {   // km/h。speed(m/s)がなければ距離と時間から計算
+      const q = p[i-1];
+      x.v = x.extra.speed !== undefined ? x.extra.speed * 3.6 : q && x.t > q.t ? map.distance(q.ll, x.ll) / (x.t - q.t) * 3600 : 0;
+    });
+    pts = p;
+    $('time').max = Math.floor((p.at(-1).t - p[0].t) / 1000);
     let dist = 0, last = p[0].ll;
     for (const x of p) { const d = map.distance(last, x.ll); if (d > 15) { dist += d; last = x.ll; } }
 
-    const line = L.polyline(p.map(x => x.ll), {color:'#1565a8', weight:4}).addTo(layer);
+    const line = L.latLngBounds(p.map(x => x.ll));
+    draw();
     const dot = (x, color, label) => L.circleMarker(x.ll, {radius:8, color:'#fff', fillColor:color, fillOpacity:1}).bindPopup(label).addTo(layer);
     dot(p[0], '#2e8b57', `開始 ${hm(p[0].t)}`);
     dot(p.at(-1), '#c0392b', `終了 ${hm(p.at(-1).t)}`);
@@ -157,11 +175,124 @@ async function show(key) {
       li.onclick = () => { map.setView(s.ll, 17); mark.openPopup(); };
       $('stays').append(li);
     }
-    map.fitBounds(line.getBounds(), {padding:[30,30], maxZoom:17});
+    map.fitBounds(line, {padding:[30,30], maxZoom:17});
     $('info').textContent = `${hm(p[0].t)}〜${hm(p.at(-1).t)}、移動距離 約${(dist/1000).toFixed(1)}km` + ($('stays').children.length ? '。滞在:' : '');
   } catch (e) {
     if (id === request) $('info').textContent = '読み込めませんでした。ドライブの接続を確認してください。' + e.message;
   }
+}
+
+let pts = [], trace = L.layerGroup(), cursor = null, timer = null, picking = false, ring = null;
+const tip = L.tooltip({direction:'top', offset:[0,-8]});
+
+const colorOf = v => !$('color').checked ? '#1565a8' : v <= 7 ? '#2e8b57' : v <= 25 ? '#e69500' : v <= 60 ? '#1565a8' : '#c0392b';
+function draw() {
+  layer.removeLayer(trace);
+  trace = L.layerGroup().addTo(layer);
+  let run = [pts[0]?.ll], color;
+  for (let i = 1; i < pts.length; i++) {
+    const c = colorOf(pts[i].v);
+    if (color && c !== color) { L.polyline(run, {color, weight:4, interactive:false}).addTo(trace); run = [pts[i-1].ll]; }
+    color = c; run.push(pts[i].ll);
+  }
+  if (color) L.polyline(run, {color, weight:4, interactive:false}).addTo(trace);
+  layer.eachLayer(l => l.bringToFront?.());
+  $('legend').hidden = !$('color').checked;
+}
+$('color').onchange = draw;
+
+function describe(x) {
+  const e = x.extra, n = (v, d) => (+v).toFixed(d);
+  const rows = [`<b>${new Date(x.t).toLocaleTimeString('ja-JP')}</b>`, `速度 ${n(x.v,1)}km/h`];
+  if (e.ele) rows.push(`標高 ${n(e.ele,0)}m`);
+  if (e.course) rows.push(`進行方向 ${['北','北東','東','南東','南','南西','西','北西'][Math.round(e.course/45)%8]}（${n(e.course,0)}°）`);
+  if (e.src) rows.push(`測位 ${e.src === 'gps' ? 'GPS' : e.src === 'network' ? 'ネットワーク' : '不明'}`);
+  if (e.sat) rows.push(`衛星 ${n(e.sat,0)}個`);
+  if (e.hdop) rows.push(`HDOP ${e.hdop} / VDOP ${e.vdop ?? '-'} / PDOP ${e.pdop ?? '-'}`);
+  if (e.geoidheight) rows.push(`ジオイド高 ${e.geoidheight}m`);
+  return rows.join('<br>');
+}
+function hover(ev) {
+  let best = null, min = 12;   // 画面上で12px以内の最も近い記録点
+  for (const x of pts) {
+    const d = ev.containerPoint.distanceTo(map.latLngToContainerPoint(x.ll));
+    if (d < min) { min = d; best = x; }
+  }
+  if (best) tip.setLatLng(best.ll).setContent(describe(best)).addTo(map); else tip.remove();
+}
+map.on('mousemove', hover);
+map.on('click', ev => { if (picking) search(ev.latlng); else hover(ev); });
+
+function stop() { clearInterval(timer); timer = null; $('play').textContent = '▶ 再生'; }
+function reset() {
+  stop(); pts = []; cursor = null; tip.remove();
+  $('time').max = 0; $('time').value = 0; $('now').textContent = '';
+}
+function seek() {
+  if (!pts.length) return;
+  const t = pts[0].t + $('time').value * 1000;
+  let i = 0;
+  while (i < pts.length - 1 && pts[i+1].t <= t) i++;
+  cursor ??= L.circleMarker(pts[i].ll, {radius:9, color:'#000', fillColor:'#ffe100', fillOpacity:1, interactive:false}).addTo(layer);
+  cursor.setLatLng(pts[i].ll).bringToFront();
+  if (!map.getBounds().contains(pts[i].ll)) map.panTo(pts[i].ll);
+  $('now').textContent = `${hm(t)}　${pts[i].v.toFixed(0)}km/h`;
+}
+$('time').oninput = seek;
+$('play').onclick = () => {
+  if (timer) return stop();
+  if (!pts.length) return;
+  const s = $('time');
+  if (+s.value >= +s.max) s.value = 0;
+  $('play').textContent = '⏸ 停止';
+  timer = setInterval(() => { s.value = +s.value + $('rate').value / 10; seek(); if (+s.value >= +s.max) stop(); }, 100);
+};
+
+$('fold').onclick = () => { document.body.classList.toggle('closed'); map.invalidateSize(); };
+
+// 検索用の索引: 約50mごとに間引いた座標を日ごとに保存し、次回は変更分だけ読む
+async function indexDay(day) {
+  const f = await files.get(day).getFile();
+  const old = await db('readonly', s => s.get('i' + day));
+  if (old && old.m === f.lastModified) return old.p;
+  const xml = new DOMParser().parseFromString(await f.text(), 'application/xml');
+  const p = []; let last = null;
+  for (const e of xml.getElementsByTagName('trkpt')) {
+    if (+(e.getElementsByTagName('hdop')[0]?.textContent ?? 0) > 10) continue;
+    const ll = L.latLng(+e.getAttribute('lat'), +e.getAttribute('lon'));
+    if (!last || map.distance(last, ll) > 50) { p.push(ll.lat, ll.lng); last = ll; }
+  }
+  const packed = Float32Array.from(p);
+  await db('readwrite', s => s.put({m:f.lastModified, p:packed}, 'i' + day));
+  return packed;
+}
+$('pick').onclick = () => {
+  if (!days.length) { $('status').textContent = '先にフォルダを選んでください。'; return; }
+  picking = true; $('status').textContent = '地図上の場所をクリックしてください。';
+};
+async function search(at) {
+  picking = false; $('pick').disabled = true; $('hits').innerHTML = '';
+  const r = +$('radius').value;
+  if (ring) ring.remove();
+  ring = L.circle(at, {radius:r, color:'#7b2d8b', interactive:false}).addTo(map);
+  let found = 0, failed = 0;
+  for (let i = days.length - 1; i >= 0; i--) {
+    const day = days[i];
+    $('status').textContent = `検索中 ${days.length - i}/${days.length}日（${found}日該当）`;
+    try {
+      const p = await indexDay(day);
+      for (let j = 0; j < p.length; j += 2) {
+        if (map.distance(at, [p[j], p[j+1]]) <= r) {
+          const li = document.createElement('li');
+          li.textContent = `${day.slice(0,4)}/${day.slice(4,6)}/${day.slice(6)}`;
+          li.onclick = () => show(day);
+          $('hits').append(li); found++; break;
+        }
+      }
+    } catch { failed++; }
+  }
+  $('status').textContent = `${found}日該当` + (failed ? `（${failed}日は読み込めませんでした）` : '');
+  $('pick').disabled = false;
 }
 </script>
 </body>
