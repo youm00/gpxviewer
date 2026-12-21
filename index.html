@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>わたしのタイムライン</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;font:14px "BIZ UDPGothic","Yu Gothic UI",sans-serif;color:#1d2b36}
+aside{width:320px;padding:14px;overflow:auto;border-right:1px solid #cfd8de;background:#f7f9fa}
+#map{flex:1}
+button,select{font:inherit;padding:5px 8px;border:1px solid #aebbc4;border-radius:4px;background:#fff;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+.row{display:flex;gap:6px;margin:10px 0}.row>*{flex:1}
+#cal{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;text-align:center}
+#cal button{padding:6px 0;border:0}
+#cal button:disabled{background:none}
+#cal .has{background:#d6e8f7}#cal .sel{background:#1565a8;color:#fff}
+h2{font-size:18px;margin:16px 0 4px}
+li{cursor:pointer;margin:6px 0}ul{padding-left:18px}
+</style>
+</head>
+<body>
+<aside>
+  <div class="row"><button id="open">GPSLogフォルダを選ぶ</button></div>
+  <div class="row"><button id="prev">前の日</button><button id="next">次の日</button></div>
+  <div class="row"><select id="year"></select><select id="month"></select></div>
+  <div id="cal"></div>
+  <h2 id="title"></h2>
+  <div id="info">最初にフォルダを選んでください。</div>
+  <ul id="stays"></ul>
+</aside>
+<div id="map"></div>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map').setView([35.86, 139.65], 11);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap contributors'}).addTo(map);
+const gsi = L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {maxZoom:18, attribution:'地理院タイル'});
+L.control.layers({'OpenStreetMap':osm, '地理院地図（淡色）':gsi}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+const files = new Map();   // "YYYYMMDD" -> FileSystemFileHandle
+let days = [], current = null, request = 0;
+
+function db(mode, fn) {
+  return new Promise((ok, ng) => {
+    const open = indexedDB.open('timeline', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('s');
+    open.onerror = () => ng(open.error);
+    open.onsuccess = () => {
+      const r = fn(open.result.transaction('s', mode).objectStore('s'));
+      r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error);
+    };
+  });
+}
+
+async function load(dir) {
+  $('info').textContent = 'ファイル一覧を読み込み中…';
+  try { dir = await dir.getDirectoryHandle('GPSLog'); } catch {}
+  files.clear();
+  for await (const [name, handle] of dir.entries()) {
+    const m = name.match(/^(\d{8})\.gpx$/i);
+    if (m && handle.kind === 'file') files.set(m[1], handle);
+  }
+  days = [...files.keys()].sort();
+  if (!days.length) { $('info').textContent = 'YYYYMMDD.gpx が見つかりません。'; return; }
+  $('year').innerHTML = [...new Set(days.map(d => d.slice(0,4)))].map(y => `<option value="${y}">${y}年</option>`).join('');
+  $('open').textContent = `フォルダを変更（${days.length}日分）`;
+  show(days.at(-1));
+}
+
+$('open').onclick = async () => {
+  try {
+    const saved = await db('readonly', s => s.get('dir')).catch(() => null);
+    if (saved && !days.length && await saved.requestPermission() === 'granted') return await load(saved);
+    const dir = await showDirectoryPicker();
+    await db('readwrite', s => s.put(dir, 'dir')).catch(() => {});
+    await load(dir);
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      $('info').textContent = '読み込めませんでした。ドライブの接続を確認し、もう一度フォルダを選んでください。' + e.message;
+      await db('readwrite', s => s.delete('dir')).catch(() => {});
+    }
+  }
+};
+
+function calendar() {
+  const y = +$('year').value, m = +$('month').value;
+  let html = [...'日月火水木金土'].map(w => `<span>${w}</span>`).join('');
+  html += '<span></span>'.repeat(new Date(y, m-1, 1).getDay());
+  for (let d = 1; d <= new Date(y, m, 0).getDate(); d++) {
+    const key = `${y}${String(m).padStart(2,'0')}${String(d).padStart(2,'0')}`;
+    html += `<button data-d="${key}" class="${key===current?'sel':files.has(key)?'has':''}" ${files.has(key)?'':'disabled'}>${d}</button>`;
+  }
+  $('cal').innerHTML = html;
+}
+$('month').innerHTML = Array.from({length:12}, (_, i) => `<option value="${i+1}">${i+1}月</option>`).join('');
+$('year').onchange = $('month').onchange = calendar;
+$('cal').onclick = e => { if (e.target.dataset.d) show(e.target.dataset.d); };
+
+const step = n => { const d = days[days.indexOf(current) + n]; if (d) show(d); };
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.id === 'map') return;
+  if (e.key === 'ArrowLeft') step(-1);
+  if (e.key === 'ArrowRight') step(1);
+});
+
+const hm = t => new Date(t).toLocaleTimeString('ja-JP', {hour:'2-digit', minute:'2-digit'});
+
+// 半径100m以内に10分以上いた場所を「滞在」とみなす
+function findStays(p) {
+  const out = [];
+  for (let i = 0, j; i < p.length; i = j) {
+    for (j = i + 1; j < p.length && map.distance(p[i].ll, p[j].ll) < 100; j++);
+    const end = p[j-1].t;
+    if (end - p[i].t >= 600000) out.push({ll:p[i].ll, from:p[i].t, to:end});
+    else j = i + 1;
+  }
+  return out;
+}
+
+async function show(key) {
+  const id = ++request;
+  current = key;
+  $('year').value = key.slice(0,4); $('month').value = +key.slice(4,6);
+  calendar();
+  $('prev').disabled = key === days[0];
+  $('next').disabled = key === days.at(-1);
+  $('title').textContent = `${key.slice(0,4)}年${+key.slice(4,6)}月${+key.slice(6)}日`;
+  $('info').textContent = '読み込み中…'; $('stays').innerHTML = ''; layer.clearLayers();
+  try {
+    const text = await (await files.get(key).getFile()).text();
+    if (id !== request) return;   // 連打時は最後の日だけ描画
+    const xml = new DOMParser().parseFromString(text, 'application/xml');
+    const p = [...xml.getElementsByTagName('trkpt')].map(e => ({
+      ll: L.latLng(+e.getAttribute('lat'), +e.getAttribute('lon')),
+      t: Date.parse(e.getElementsByTagName('time')[0]?.textContent),
+      hdop: +(e.getElementsByTagName('hdop')[0]?.textContent ?? 0)
+    })).filter(x => x.hdop <= 10);
+    if (!p.length) { $('info').textContent = '表示できる位置データがありません。'; return; }
+
+    let dist = 0, last = p[0].ll;
+    for (const x of p) { const d = map.distance(last, x.ll); if (d > 15) { dist += d; last = x.ll; } }
+
+    const line = L.polyline(p.map(x => x.ll), {color:'#1565a8', weight:4}).addTo(layer);
+    const dot = (x, color, label) => L.circleMarker(x.ll, {radius:8, color:'#fff', fillColor:color, fillOpacity:1}).bindPopup(label).addTo(layer);
+    dot(p[0], '#2e8b57', `開始 ${hm(p[0].t)}`);
+    dot(p.at(-1), '#c0392b', `終了 ${hm(p.at(-1).t)}`);
+    for (const s of findStays(p)) {
+      const label = `${hm(s.from)}〜${hm(s.to)}（${Math.round((s.to - s.from)/60000)}分）`;
+      const mark = dot(s, '#e69500', `滞在 ${label}`);
+      const li = document.createElement('li');
+      li.textContent = label;
+      li.onclick = () => { map.setView(s.ll, 17); mark.openPopup(); };
+      $('stays').append(li);
+    }
+    map.fitBounds(line.getBounds(), {padding:[30,30], maxZoom:17});
+    $('info').textContent = `${hm(p[0].t)}〜${hm(p.at(-1).t)}、移動距離 約${(dist/1000).toFixed(1)}km` + ($('stays').children.length ? '。滞在:' : '');
+  } catch (e) {
+    if (id === request) $('info').textContent = '読み込めませんでした。ドライブの接続を確認してください。' + e.message;
+  }
+}
+</script>
+</body>
+</html>
